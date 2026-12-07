@@ -32,6 +32,7 @@ jobs:
         with:
           ref: main
           fetch-depth: 0
+          token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Check breaking update policy
         id: breaking_guard
@@ -45,22 +46,43 @@ jobs:
       - name: Sync upstream changes
         id: sync
         if: steps.breaking_guard.outputs.blocked != 'true'
-        uses: aormsby/Fork-Sync-With-Upstream-action@v3.4
-        with:
-          upstream_sync_repo: MarSeventh/CloudFlare-ImgBed
-          upstream_sync_branch: main
-          target_sync_branch: main
-          target_repo_token: ${{ secrets.SYNC_TOKEN || secrets.GITHUB_TOKEN }}
-          test_mode: false
+        env:
+          HAS_SYNC_TOKEN: ${{ secrets.SYNC_TOKEN != '' }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/MarSeventh/CloudFlare-ImgBed.git 2>/dev/null || true
+          git fetch upstream main
+          UPSTREAM_DIFF=$(git rev-list HEAD..upstream/main --count)
+          echo "Upstream commits ahead: $UPSTREAM_DIFF"
+          if [ "$UPSTREAM_DIFF" -eq 0 ]; then
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git merge --no-commit --no-ff -X theirs upstream/main || true
+          git checkout HEAD -- .github/workflows/sync-upstream.yml .github/workflows/deploy-worker.yml || true
+          if [ "$HAS_SYNC_TOKEN" != "true" ]; then
+            # Default GITHUB_TOKEN lacks `workflows` scope; keep local workflows untouched so push succeeds
+            git checkout HEAD -- .github/workflows/ || true
+          fi
+          git add -A
+          if git diff --cached --quiet; then
+            echo "synced=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git commit -m "chore: sync upstream MarSeventh/CloudFlare-ImgBed"
+          git push origin main
+          echo "synced=true" >> "$GITHUB_OUTPUT"
 
       - name: Complete breaking update notices
-        if: steps.sync.outcome == 'success'
+        if: steps.sync.outcome == 'success' && steps.sync.outputs.synced == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: bash .github/breaking-updates/scripts/breaking-update-guard.sh complete
 
       - name: Trigger Worker deploy
-        if: steps.sync.outcome == 'success'
+        if: steps.sync.outcome == 'success' && steps.sync.outputs.synced == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh workflow run deploy-worker.yml --repo "${{ github.repository }}" --ref main
